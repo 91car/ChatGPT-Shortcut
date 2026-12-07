@@ -3,11 +3,15 @@ name: 🐳 Build and Push Docker Image
 on:
   push:
     # 推 v* tag 即构建（之前是 release: published——要去 GitHub 点 Publish release 才触发）。
-    # 版本号取 tag，与 package.json 对不上会在构建前中止。
+    # 在线镜像版本号取 Git tag。
     # 非 v* 的 tag（如 backup-before-split）不匹配，不会触发。
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '已有的正式 Git tag（如 v4.5.4）。仅补发在线镜像，并更新 latest 等标签。'
+        type: string
 
 permissions:
   contents: read
@@ -16,7 +20,7 @@ permissions:
 # 同一 ref 只允许一个镜像构建在跑：多架构构建本身要 15–18 分钟，
 # 两个并行的 buildx 会互相抢 gha 缓存，还会对同一批标签各推一遍。
 concurrency:
-  group: docker-${{ github.ref }}
+  group: docker-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -44,9 +48,21 @@ jobs:
     # 多架构构建实测 15–18 分钟，留足余量；默认 360 分钟会让卡死的 buildx 白占一天。
     timeout-minutes: 60
     steps:
+      - name: Validate release tag
+        if: inputs.release_tag
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$ ]]; then
+            echo "::error::Release tag must use the vMAJOR.MINOR.PATCH format."
+            exit 1
+          fi
+
       - name: 🚚 Check out the repo
+        id: source
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || '' }}
           fetch-depth: 0 # showLastUpdateTime 需要完整 git 历史读取文档最后更新时间
 
       - name: Set up QEMU
@@ -69,27 +85,12 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: 📦 Read package.json version
+        if: github.ref_type == 'branch' && !inputs.release_tag
         id: pkg
         run: |
           VERSION=$(node -p "require('./package.json').version")
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
           echo "Read version: ${VERSION}"
-
-      - name: 🔍 Verify tag matches package.json version
-        # Docker 标签取自 package.json，不是 git tag。两者不一致时，metadata-action 会拿
-        # package.json 的版本号去覆盖一个**已经存在**的同名标签 —— 那个标签原本指向
-        # 上一个版本的镜像，覆盖后没有任何提示，pull 下来的是另一个版本的构建。
-        # 这里把它挡在构建之前。手动触发时没有 tag 可比，跳过校验。
-        run: |
-          PKG_VERSION=$(node -p "require('./package.json').version")
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TAG="${GITHUB_REF_NAME#v}"
-            if [ "$TAG" != "$PKG_VERSION" ]; then
-              echo "::error::tag ($GITHUB_REF_NAME) 与 package.json 版本 ($PKG_VERSION) 不一致 —— Docker 标签会覆盖已有镜像，已中止。"
-              exit 1
-            fi
-          fi
-          echo "版本校验通过：$PKG_VERSION (tag=$GITHUB_REF_NAME)"
 
       - name: 🏷️ Extract metadata (tags, labels) for Docker
         id: meta
@@ -98,13 +99,14 @@ jobs:
           images: |
             ${{ vars.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
             ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}
-          # value= 让 semver tag 取 package.json 版本号而非 git tag，
-          # 这样手动触发（workflow_dispatch，无 tag）也能得到版本号 + latest
+          # 补发时用指定的 tag。从分支手动触发且未指定 tag 时用 package.json。
+          # value 为空时，metadata-action 读取触发 workflow 的 Git tag。
           tags: |
-            type=semver,pattern={{version}},value=${{ steps.pkg.outputs.version }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.pkg.outputs.version }}
-            type=semver,pattern={{major}},value=${{ steps.pkg.outputs.version }}
-            type=raw,value=latest
+            type=semver,pattern={{version}},value=${{ inputs.release_tag || steps.pkg.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.release_tag || steps.pkg.outputs.version }}
+            type=semver,pattern={{major}},value=${{ inputs.release_tag || steps.pkg.outputs.version }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.source.outputs.commit }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v7
@@ -121,7 +123,7 @@ jobs:
     # 离线镜像跟在线镜像一起出：同一个 tag 触发，构建的是 **offline 分支的代码**
     # （那份没有远程 API 的离线版），而不是 tag 指向的那份 main 代码。
     # 两者 Dockerfile 完全一致，差别只在代码与快照脚本。
-    if: ${{ github.repository_owner == 'rockbenben' && (github.event_name != 'push' || !contains(github.ref_name, '-')) }}
+    if: ${{ !inputs.release_tag && github.repository_owner == 'rockbenben' && (github.event_name != 'push' || !contains(github.ref_name, '-')) }}
     name: Push offline Docker image
     runs-on: ubuntu-latest
     timeout-minutes: 60
